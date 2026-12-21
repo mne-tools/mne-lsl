@@ -23,7 +23,13 @@ from numpy.testing import assert_allclose
 from scipy.fft import fft, fftfreq
 from scipy.signal import find_peaks
 
-from mne_lsl.lsl import StreamInfo, StreamInlet, StreamOutlet, resolve_streams
+from mne_lsl.lsl import (
+    StreamInfo,
+    StreamInlet,
+    StreamOutlet,
+    local_clock,
+    resolve_streams,
+)
 from mne_lsl.stream import StreamLSL as Stream
 from mne_lsl.utils._tests import match_stream_and_raw_data
 from mne_lsl.utils.logs import _use_log_level
@@ -807,6 +813,52 @@ def test_stream_irregularly_sampled(close_io: Callable[[], None]) -> None:
         stream._check_connected_and_regular_sampling("test")
     stream.disconnect()
     close_io()
+
+
+def test_stream_buffer_updates_preserve_sample_order_and_snapshots(
+    close_io: Callable[[], None],
+) -> None:
+    """Test partial and full buffer updates and retained snapshots."""
+    source_id = f"pytest-{uuid.uuid4().hex}"
+    sinfo = StreamInfo("buffer-updates", "gaze", 2, 0, "float32", source_id)
+    outlet = StreamOutlet(sinfo)
+    stream = Stream(bufsize=4, source_id=source_id)
+    try:
+        with pytest.warns(
+            RuntimeWarning, match="while reading the channel description"
+        ):
+            stream.connect(acquisition_delay=None)
+        assert outlet.wait_for_consumers(timeout=2)
+
+        data = np.arange(16, dtype=np.float32).reshape(8, 2)
+        timestamps = local_clock() - 0.2 + np.arange(8) * 0.01
+
+        def acquire_chunk(start: int, stop: int) -> tuple[NDArray, NDArray]:
+            outlet.push_chunk(data[start:stop], timestamp=timestamps[start:stop])
+            deadline = time.monotonic() + 2
+            while stream.n_new_samples < stop - start:
+                stream.acquire()
+                assert time.monotonic() < deadline, "Timed out waiting for samples"
+                if stream.n_new_samples < stop - start:
+                    time.sleep(0.005)
+            return stream.get_data()
+
+        first_data, first_timestamps = acquire_chunk(0, 2)
+        second_data, second_timestamps = acquire_chunk(2, 4)
+        full_data, full_timestamps = acquire_chunk(4, 8)
+
+        np.testing.assert_array_equal(first_data[:, :2], 0)
+        np.testing.assert_array_equal(first_data[:, 2:], data[:2].T)
+        np.testing.assert_array_equal(first_timestamps[:2], 0)
+        np.testing.assert_array_equal(first_timestamps[2:], timestamps[:2])
+        np.testing.assert_array_equal(second_data, data[:4].T)
+        np.testing.assert_array_equal(second_timestamps, timestamps[:4])
+        np.testing.assert_array_equal(full_data, data[4:].T)
+        np.testing.assert_array_equal(full_timestamps, timestamps[4:])
+    finally:
+        if stream.connected:
+            stream.disconnect()
+        close_io()
 
 
 def test_stream_irregularly_sampled_invalid(close_io: Callable[[], None]) -> None:
