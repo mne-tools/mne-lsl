@@ -425,14 +425,17 @@ class StreamLSL(BaseStream):
             for callback in self._callbacks:
                 data, timestamps = callback(data, timestamps, self._info)
 
-            # roll and update buffers
+            # Keep existing snapshots valid while copying only the retained samples.
+            n_samples = timestamps.size
             with self._lock:
-                self._buffer = np.roll(self._buffer, -timestamps.size, axis=0)
-                self._timestamps = np.roll(self._timestamps, -timestamps.size, axis=0)
-                self._buffer[-timestamps.size :, :] = data
-                self._timestamps[-timestamps.size :] = timestamps
-                # update the number of new samples available
-                self._n_new_samples += timestamps.size
+                buffer = np.empty_like(self._buffer)
+                time_buffer = np.empty_like(self._timestamps)
+                buffer[:-n_samples] = self._buffer[n_samples:]
+                time_buffer[:-n_samples] = self._timestamps[n_samples:]
+                buffer[-n_samples:] = data
+                time_buffer[-n_samples:] = timestamps
+                self._buffer, self._timestamps = buffer, time_buffer
+                self._n_new_samples += n_samples
             if self._timestamps.size < self._n_new_samples:
                 logger.info(
                     "The number of new samples exceeds the buffer size. Consider using "
